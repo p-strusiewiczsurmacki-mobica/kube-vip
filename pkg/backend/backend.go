@@ -19,7 +19,7 @@ const (
 )
 
 type Backend interface {
-	Check(context.Context) (bool, error)
+	Check(context.Context) error
 	Address() string
 	Port() uint16
 	Key() Key

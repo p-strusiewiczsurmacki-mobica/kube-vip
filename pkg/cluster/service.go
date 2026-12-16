@@ -254,11 +254,10 @@ func (cluster *Cluster) StartVipService(ctx context.Context, c *kubevip.Config, 
 
 				for _, status := range backendMap {
 					entry := status.Backend
-					healthy, err := entry.Check(ctx)
+					err := entry.Check(ctx)
 					if err != nil {
 						log.Error("error checking backend", "address", entry.Address(), "port", entry.Port(), "err", err)
-					}
-					if healthy {
+					} else {
 						// Normal VIP addition with precheck, use skipDAD=false for normal DAD process
 						_, err = network.AddIP(true, false)
 						if err != nil {

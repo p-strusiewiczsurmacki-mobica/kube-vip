@@ -279,19 +279,19 @@ func (cluster *Cluster) healthCheckLoop(ctx context.Context, c *kubevip.Config, 
 	defer ticker.Stop()
 
 	for {
-		healthy, err := probe.Check(ctx)
+		err := probe.Check(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		if healthy {
-			consecutiveFailures = 0
-			callbacks.onHealthy()
-		} else {
+		if err != nil {
 			consecutiveFailures++
 			log.Warn("Control-plane health check failed", "address", c.ControlPlaneHealthCheck.Address, "consecutive", consecutiveFailures, "threshold", threshold, "err", err)
 			if callbacks.onUnhealthy(consecutiveFailures >= threshold) {
 				return
 			}
+		} else {
+			consecutiveFailures = 0
+			callbacks.onHealthy()
 		}
 
 		select {
