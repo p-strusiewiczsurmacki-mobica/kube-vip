@@ -78,7 +78,8 @@ func (cluster *Cluster) StartVipService(ctx context.Context, c *kubevip.Config, 
 			if c.ControlPlaneHealthCheck.Address != "" {
 				// The health check loop owns route advertisement/withdrawal when configured.
 				wg.Go(func() {
-					cluster.bgpHealthCheckLoop(ctx, c, bgpServer, network)
+					callbacks := bgpHealthCheckCallbacks(ctx, c, bgpServer, network)
+					cluster.healthCheckLoop(ctx, c, callbacks)
 				})
 			} else {
 				// Lets advertise the VIP over BGP, the host needs to be passed using CIDR notation.
@@ -325,112 +326,6 @@ func (cluster *Cluster) StartVipService(ctx context.Context, c *kubevip.Config, 
 	}
 
 	return nil
-}
-
-// bgpHealthCheckLoop announces the VIP route while the control plane is healthy.
-// With ControlPlaneHealthCheck.GateVIP it also adds the VIP before announcing and
-// removes it once the route is withdrawn. On shutdown it withdraws the route but keeps the VIP.
-func (cluster *Cluster) bgpHealthCheckLoop(ctx context.Context, c *kubevip.Config, bgpServer bgp.BGPManager, network vip.Network) {
-	period := time.Duration(c.ControlPlaneHealthCheck.PeriodSeconds) * time.Second
-	vipCIDR := network.CIDR()
-
-	consecutiveFailures := 0
-	routeAnnounced := false
-	ticker := time.NewTicker(period)
-	defer ticker.Stop()
-
-	log.Info("Starting BGP health check",
-		"address", c.ControlPlaneHealthCheck.Address,
-		"cidr", vipCIDR,
-		"period", period,
-		"timeout", cluster.healthCheckHTTPClient.Timeout,
-		"threshold", c.ControlPlaneHealthCheck.FailureThreshold,
-		"gateVIP", c.ControlPlaneHealthCheck.GateVIP,
-	)
-
-	b, err := backend.New(&backend.Config{
-		Type:    backend.HTTP,
-		Address: c.ControlPlaneHealthCheck.Address,
-		Client:  cluster.healthCheckHTTPClient,
-	})
-	if err != nil {
-		log.Error("failed to create BGP healthcheck backend", "err", err)
-		return
-	}
-
-	for {
-		healthy, healthErr := b.Check(ctx)
-		if healthy {
-			consecutiveFailures = 0
-			if !routeAnnounced {
-				log.Info("BGP health check passed, announcing route", "cidr", vipCIDR)
-				var err error
-				// The VIP must be in place before the route attracts traffic to it.
-				if c.ControlPlaneHealthCheck.GateVIP {
-					var added bool
-					// Call AddIP with precheck=false so it always adds the VIP and sets up
-					// its firewall rules (nftables or iptables), even when the VIP is
-					// already on the interface. With precheck=true, AddIP returns early if
-					// the VIP is already there. If a previous attempt added the VIP but
-					// failed to set up the firewall rules, the retry would skip them and we
-					// would announce the route without them. Both steps are idempotent, so
-					// repeating them is safe.
-					added, err = network.AddIP(false, false)
-					if added {
-						log.Info("BGP health check: added VIP", "address", network.IP())
-					}
-				}
-				if err == nil {
-					err = bgpServer.AddHost(ctx, vipCIDR, c.NodeName)
-				}
-				if err != nil {
-					log.Error("BGP health check: failed to announce route", "cidr", vipCIDR, "err", err)
-				} else {
-					routeAnnounced = true
-				}
-			}
-		} else if ctx.Err() == nil {
-			// If the context was cancelled, the check failed because it was interrupted
-			// and we don't know whether the API server is healthy, so we skip the failure
-			// threshold check. This handles shutdown, where we don't want to remove the
-			// VIP. The ctx.Done() case below withdraws the route.
-			consecutiveFailures++
-			if healthErr != nil {
-				log.Warn("BGP health check failed", "address", c.ControlPlaneHealthCheck.Address, "consecutive", consecutiveFailures, "err", healthErr)
-			}
-			if consecutiveFailures >= c.ControlPlaneHealthCheck.FailureThreshold && routeAnnounced {
-				log.Warn("BGP health check threshold reached, withdrawing route", "failureThreshold", c.ControlPlaneHealthCheck.FailureThreshold, "cidr", vipCIDR)
-				if err := bgpServer.DelHost(ctx, vipCIDR, c.NodeName); err != nil {
-					log.Error("BGP health check: failed to withdraw route", "cidr", vipCIDR, "err", err)
-				} else {
-					routeAnnounced = false
-				}
-			}
-			// If the route is not announced, this is either because we just
-			// reached the consecutive failure threshold and we just removed the
-			// route or because this is the first check after starting the
-			// program. On either case, if the healthcheck failed, we want to
-			// remove the VIP. DeleteIP is idempotent.
-			if c.ControlPlaneHealthCheck.GateVIP && !routeAnnounced {
-				if deleted, err := network.DeleteIP(); err != nil {
-					log.Error("BGP health check: failed to remove VIP", "address", network.IP(), "err", err)
-				} else if deleted {
-					log.Info("BGP health check: removed VIP", "address", network.IP())
-				}
-			}
-		}
-
-		select {
-		case <-ctx.Done():
-			if routeAnnounced {
-				if err := bgpServer.DelHost(ctx, vipCIDR, c.NodeName); err != nil {
-					log.Error("BGP health check: failed to withdraw route", "cidr", vipCIDR, "err", err)
-				}
-			}
-			return
-		case <-ticker.C:
-		}
-	}
 }
 
 func getNodeIPs(ctx context.Context, nodename string, client *kubernetes.Clientset) ([]string, error) {

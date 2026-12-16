@@ -42,7 +42,7 @@ func TestARPHealthCheckLoop_RelinquishesAfterThreshold(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	relinquished := make(chan struct{})
-	go c.arpHealthCheckLoop(ctx, cfg, func() { close(relinquished) })
+	go c.healthCheckLoop(ctx, cfg, arpHealthCheckCallbacks(func() { close(relinquished) }))
 
 	select {
 	case <-relinquished:
@@ -76,7 +76,7 @@ func TestARPHealthCheckLoop_StopsOnContextCancel(t *testing.T) {
 	relinquished := make(chan struct{}, 1)
 	done := make(chan struct{})
 	go func() {
-		c.arpHealthCheckLoop(ctx, cfg, func() { relinquished <- struct{}{} })
+		c.healthCheckLoop(ctx, cfg, arpHealthCheckCallbacks(func() { relinquished <- struct{}{} }))
 		close(done)
 	}()
 
