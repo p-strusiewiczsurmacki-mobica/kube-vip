@@ -382,9 +382,10 @@ func ipAndFamily(address string) (netip.Addr, ipvs.AddressFamily, error) {
 }
 
 func (lb *IPVSLoadBalancer) healthCheck(ctx context.Context) {
-	backend.Watch(ctx, lb.interval, func() {
+	_ = backend.Watch(ctx, lb.interval, func() error {
 		lb.performHealthCheck(ctx)
-	})
+		return nil
+	}, false)
 }
 
 func (lb *IPVSLoadBalancer) requestRestart() {

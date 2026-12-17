@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -170,7 +171,6 @@ func arpHealthCheckCallbacks(onFailure func(), startLog func()) *healthcheckCall
 		onUnhealthy: func(thresholdReached bool) bool {
 			if thresholdReached {
 				log.Warn("ARP control-plane health check threshold reached, relinquishing leadership")
-				onFailure()
 			}
 
 			return thresholdReached
@@ -265,7 +265,6 @@ func (cluster *Cluster) healthCheckLoop(ctx context.Context, c *kubevip.Config, 
 			"default", kubevip.DefaultControlPlaneHealthCheckFailureThreshold)
 		threshold = kubevip.DefaultControlPlaneHealthCheckFailureThreshold
 	}
-	period := time.Duration(periodSeconds) * time.Second
 
 	probe, err := backend.New(&backend.Config{
 		Type:    backend.HTTP,
@@ -291,32 +290,39 @@ func (cluster *Cluster) healthCheckLoop(ctx context.Context, c *kubevip.Config, 
 	}()
 
 	consecutiveFailures := 0
-	ticker := time.NewTicker(period)
-	defer ticker.Stop()
 
-	for {
+	err = backend.Watch(ctx, periodSeconds, func() error {
 		err := probe.Check(ctx)
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		if err != nil {
 			consecutiveFailures++
 			log.Warn("Control-plane health check failed", "address", c.ControlPlaneHealthCheck.Address, "consecutive", consecutiveFailures, "threshold", threshold, "err", err)
 			if callbacks.onUnhealthy(consecutiveFailures >= threshold) {
-				return
+				return errHealthCheckStopRequested
 			}
 		} else {
 			consecutiveFailures = 0
 			callbacks.onHealthy()
 		}
+		return nil
+	}, true)
 
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
+	switch {
+	case err == nil || errors.Is(err, ctx.Err()):
+		return
+	case ctx.Err() != nil:
+		log.Debug("Control-plane health check loop exited due to context cancellation", "err", err)
+	case errors.Is(err, errHealthCheckStopRequested):
+		callbacks.onFailure()
+	default:
+		log.Error("Control-plane health check loop exited with error", "err", err)
+		callbacks.onFailure()
 	}
 }
+
+var errHealthCheckStopRequested = errors.New("health check stop requested")
 
 func ControlPlaneElectionVIPs(config *kubevip.Config) []string {
 	configured := config.VIP

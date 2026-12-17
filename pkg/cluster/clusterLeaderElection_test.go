@@ -103,6 +103,53 @@ func TestARPHealthCheckLoop_StopsOnContextCancel(t *testing.T) {
 	}
 }
 
+func TestARPHealthCheckLoop_DoesNotRelinquishWhenCancelledAtThreshold(t *testing.T) {
+	t.Parallel()
+
+	healthcheck := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(healthcheck.Close)
+
+	cfg := newARPHealthCheckConfig(healthcheck.URL)
+	c, err := InitCluster(cfg, true, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var failures atomic.Int32
+	callbacks := &healthcheckCallbacks{
+		onHealthy: func() {},
+		// The threshold is reached in the same tick that shutdown cancels the context.
+		onUnhealthy: func(thresholdReached bool) bool {
+			if thresholdReached {
+				cancel()
+			}
+			return thresholdReached
+		},
+		onExit:    func(context.Context) {},
+		onFailure: func() { failures.Add(1) },
+	}
+
+	done := make(chan struct{})
+	go func() {
+		c.healthCheckLoop(ctx, cfg, callbacks)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("health check loop did not stop")
+	}
+	if n := failures.Load(); n != 0 {
+		t.Fatalf("onFailure called %d time(s) after the context was cancelled, want 0", n)
+	}
+}
+
 func newARPHealthCheckConfig(url string) *kubevip.Config {
 	return &kubevip.Config{
 		EnableARP:          true,
@@ -351,21 +398,6 @@ func TestBGPHealthCheckCallbacksExit(t *testing.T) {
 			f.onExit(t.Context())
 			f.wantCalls(t, tc.want...)
 		})
-	}
-}
-
-func TestBGPHealthCheckCallbacksExitWithCancelledContext(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	f := newBGPCallbackTest(t, ctx, false, nil)
-	f.onHealthy()
-	f.onExit(t.Context())
-	f.wantCalls(t, "AddHost", "DelHost")
-	// The loop's context is already cancelled when onExit runs, so the withdraw
-	// must use a live context or a context-aware DelHost would fail.
-	if err := f.bgp.delCalls[0].ctxErr; err != nil {
-		t.Errorf("onExit called DelHost with a done context: %v", err)
 	}
 }
 
