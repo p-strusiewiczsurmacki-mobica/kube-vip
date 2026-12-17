@@ -240,15 +240,15 @@ func (lb *IPVSLoadBalancer) registerBackend(ctx context.Context, b backend.Backe
 		return nil
 	}
 
-	isHealthy, err := b.Check(ctx)
+	isHealthy := false
+	err := b.Check(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err != nil {
 		log.Error("error checking backend", "address", b.Address(), "port", b.Port(), "err", err)
-	}
-
-	if isHealthy {
+	} else {
+		isHealthy = true
 		err := lb.addBackend(b.Address(), b.Port())
 		if err != nil {
 			return err
@@ -382,9 +382,10 @@ func ipAndFamily(address string) (netip.Addr, ipvs.AddressFamily, error) {
 }
 
 func (lb *IPVSLoadBalancer) healthCheck(ctx context.Context) {
-	backend.Watch(ctx, lb.interval, func() {
+	_ = backend.Watch(ctx, lb.interval, func() error {
 		lb.performHealthCheck(ctx)
-	})
+		return nil
+	}, false)
 }
 
 func (lb *IPVSLoadBalancer) requestRestart() {
@@ -406,16 +407,16 @@ func (lb *IPVSLoadBalancer) performHealthCheck(ctx context.Context) {
 	anyUnhealthy := false
 
 	for _, entry := range lb.backendMap {
-		healthy, err := entry.Backend.Check(ctx)
+		healthy := false
+		err := entry.Backend.Check(ctx)
 		if err != nil {
+			anyUnhealthy = true
 			log.Error("error checking backend", "address", entry.Backend.Address(), "port", entry.Backend.Port(), "err", err)
+		} else {
+			healthy = true
 		}
 		if ctx.Err() != nil {
 			return
-		}
-
-		if !healthy {
-			anyUnhealthy = true
 		}
 
 		entry.Healthy = healthy

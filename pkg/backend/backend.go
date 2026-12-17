@@ -19,7 +19,7 @@ const (
 )
 
 type Backend interface {
-	Check(context.Context) (bool, error)
+	Check(context.Context) error
 	Address() string
 	Port() uint16
 	Key() Key
@@ -109,9 +109,20 @@ func (m Map) Find(backendType BackendType, address string, port uint16) *Entry {
 	return m[NewKey(backendType, address, port)]
 }
 
-func Watch(ctx context.Context, interval int, tickAction func()) {
+func Watch(ctx context.Context, interval int, tickAction func() error, immediate bool) error {
 	if interval <= 0 {
 		interval = 5
+	}
+
+	if immediate {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			if err := tickAction(); err != nil {
+				return err
+			}
+		}
 	}
 
 	ticker := time.NewTicker(time.Second * time.Duration(interval))
@@ -120,9 +131,11 @@ func Watch(ctx context.Context, interval int, tickAction func()) {
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		case <-ticker.C:
-			tickAction()
+			if err := tickAction(); err != nil {
+				return err
+			}
 		}
 	}
 }

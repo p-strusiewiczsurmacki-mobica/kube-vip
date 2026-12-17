@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -84,7 +85,8 @@ func (cluster *Cluster) StartCluster(ctx context.Context, c *kubevip.Config,
 
 			if c.EnableARP && c.EnableControlPlane && c.ControlPlaneHealthCheck.Address != "" {
 				leaderWG.Go(func() {
-					cluster.arpHealthCheckLoop(leaderCtx, c, cancelElection)
+					callbacks := arpHealthCheckCallbacks(cancelElection, arpHealthcheckStartLog(c, cluster))
+					cluster.healthCheckLoop(leaderCtx, c, callbacks)
 				})
 			}
 
@@ -118,7 +120,8 @@ func (cluster *Cluster) StartCluster(ctx context.Context, c *kubevip.Config,
 				defer leaderWG.Wait()
 
 				leaderWG.Go(func() {
-					cluster.arpHealthCheckLoop(ctx, c, cancelElection)
+					callbacks := arpHealthCheckCallbacks(cancelElection, arpHealthcheckStartLog(c, cluster))
+					cluster.healthCheckLoop(ctx, c, callbacks)
 				})
 			}
 
@@ -143,21 +146,125 @@ func (cluster *Cluster) StartCluster(ctx context.Context, c *kubevip.Config,
 	return nil
 }
 
-func (cluster *Cluster) arpHealthCheckLoop(ctx context.Context, c *kubevip.Config, onFailure func()) {
+type healthcheckCallbacks struct {
+	onHealthy   func()
+	onUnhealthy func(thresholdReached bool) bool
+	onExit      func(ctx context.Context)
+	onFailure   func()
+	startLog    func()
+}
+
+func arpHealthcheckStartLog(c *kubevip.Config, cluster *Cluster) func() {
+	return func() {
+		log.Info("Starting ARP health check",
+			"address", c.ControlPlaneHealthCheck.Address,
+			"period", time.Duration(c.ControlPlaneHealthCheck.PeriodSeconds)*time.Second,
+			"timeout", cluster.healthCheckHTTPClient.Timeout,
+			"threshold", c.ControlPlaneHealthCheck.FailureThreshold,
+		)
+	}
+}
+
+func arpHealthCheckCallbacks(onFailure func(), startLog func()) *healthcheckCallbacks {
+	return &healthcheckCallbacks{
+		onHealthy: func() {},
+		onUnhealthy: func(thresholdReached bool) bool {
+			if thresholdReached {
+				log.Warn("ARP control-plane health check threshold reached, relinquishing leadership")
+			}
+
+			return thresholdReached
+		},
+		onExit:    func(ctx context.Context) {},
+		onFailure: onFailure,
+		startLog:  startLog,
+	}
+}
+
+func bgpHealthCheckCallbacks(ctx context.Context, c *kubevip.Config, bgpServer bgp.BGPManager, network vip.Network, startLog func()) *healthcheckCallbacks {
+	routeAnnounced := false
+	vipCIDR := network.CIDR()
+
+	return &healthcheckCallbacks{
+		onHealthy: func() {
+			if !routeAnnounced {
+				log.Info("BGP health check passed, announcing route", "cidr", vipCIDR)
+				var err error
+				// The VIP must be in place before the route attracts traffic to it.
+				if c.ControlPlaneHealthCheck.GateVIP {
+					var added bool
+					// Call AddIP with precheck=false so it always adds the VIP and sets up
+					// its firewall rules (nftables or iptables), even when the VIP is
+					// already on the interface. With precheck=true, AddIP returns early if
+					// the VIP is already there. If a previous attempt added the VIP but
+					// failed to set up the firewall rules, the retry would skip them and we
+					// would announce the route without them. Both steps are idempotent, so
+					// repeating them is safe.
+					added, err = network.AddIP(false, false)
+					if added {
+						log.Info("BGP health check: added VIP", "address", network.IP())
+					}
+				}
+				if err == nil {
+					err = bgpServer.AddHost(ctx, vipCIDR, c.NodeName)
+				}
+				if err != nil {
+					log.Error("BGP health check: failed to announce route", "cidr", vipCIDR, "err", err)
+				} else {
+					routeAnnounced = true
+				}
+			}
+		},
+		onUnhealthy: func(thresholdReached bool) bool {
+			if thresholdReached && routeAnnounced {
+				log.Warn("BGP health check threshold reached, withdrawing route", "cidr", vipCIDR)
+				if err := bgpServer.DelHost(ctx, vipCIDR, c.NodeName); err != nil {
+					log.Error("BGP health check: failed to withdraw route", "cidr", vipCIDR, "err", err)
+				} else {
+					routeAnnounced = false
+				}
+			}
+			// If the route is not announced, this is either because we just
+			// reached the consecutive failure threshold and we just removed the
+			// route or because this is the first check after starting the
+			// program. On either case, if the healthcheck failed, we want to
+			// remove the VIP. DeleteIP is idempotent.
+			if c.ControlPlaneHealthCheck.GateVIP && !routeAnnounced {
+				if deleted, err := network.DeleteIP(); err != nil {
+					log.Error("BGP health check: failed to remove VIP", "address", network.IP(), "err", err)
+				} else if deleted {
+					log.Info("BGP health check: removed VIP", "address", network.IP())
+				}
+			}
+			return false
+		},
+		onExit: func(ctx context.Context) {
+			if routeAnnounced {
+				log.Info("BGP health check exiting, withdrawing route", "cidr", vipCIDR)
+				if err := bgpServer.DelHost(ctx, vipCIDR, c.NodeName); err != nil {
+					log.Error("BGP health check: failed to withdraw route", "cidr", vipCIDR, "err", err)
+				}
+			}
+		},
+		onFailure: func() {},
+		startLog:  startLog,
+	}
+}
+
+func (cluster *Cluster) healthCheckLoop(ctx context.Context, c *kubevip.Config, callbacks *healthcheckCallbacks) {
 	periodSeconds := c.ControlPlaneHealthCheck.PeriodSeconds
 	if periodSeconds <= 0 {
-		log.Warn("Invalid ARP health check period, using default", "configuredPeriod", periodSeconds,
+		log.Warn("Invalid health check period, using default", "configuredPeriod", periodSeconds,
 			"default", kubevip.DefaultControlPlaneHealthCheckPeriodSeconds)
 		periodSeconds = kubevip.DefaultControlPlaneHealthCheckPeriodSeconds
 	}
 
 	threshold := c.ControlPlaneHealthCheck.FailureThreshold
 	if threshold <= 0 {
-		log.Warn("Invalid ARP health check failure threshold, using default", "configuredThreshold", threshold,
+		log.Warn("Invalid health check failure threshold, using default", "configuredThreshold", threshold,
 			"default", kubevip.DefaultControlPlaneHealthCheckFailureThreshold)
 		threshold = kubevip.DefaultControlPlaneHealthCheckFailureThreshold
 	}
-	period := time.Duration(periodSeconds) * time.Second
 
 	probe, err := backend.New(&backend.Config{
 		Type:    backend.HTTP,
@@ -165,52 +272,57 @@ func (cluster *Cluster) arpHealthCheckLoop(ctx context.Context, c *kubevip.Confi
 		Client:  cluster.healthCheckHTTPClient,
 	})
 	if err != nil {
-		log.Error("Failed to create ARP health check probe", "err", err)
+		log.Error("Failed to create health check probe", "err", err)
 		if ctx.Err() == nil {
-			onFailure()
+			callbacks.onFailure()
 		}
 		return
 	}
 
-	log.Info("Starting ARP health check",
-		"address", c.ControlPlaneHealthCheck.Address,
-		"period", period,
-		"timeout", cluster.healthCheckHTTPClient.Timeout,
-		"threshold", threshold,
-	)
+	if callbacks.startLog != nil {
+		callbacks.startLog()
+	}
+
+	defer func() {
+		exitCtx, exitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer exitCancel()
+		callbacks.onExit(exitCtx)
+	}()
 
 	consecutiveFailures := 0
-	ticker := time.NewTicker(period)
-	defer ticker.Stop()
 
-	for {
+	err = backend.Watch(ctx, periodSeconds, func() error {
+		err := probe.Check(ctx)
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
-		healthy, err := probe.Check(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		if healthy {
-			consecutiveFailures = 0
-		} else {
+		if err != nil {
 			consecutiveFailures++
-			log.Warn("ARP control-plane health check failed", "consecutive", consecutiveFailures, "threshold", threshold, "err", err)
-
-			if consecutiveFailures >= threshold {
-				log.Warn("ARP control-plane health check threshold reached, relinquishing leadership")
-				onFailure()
-				return
+			log.Warn("Control-plane health check failed", "address", c.ControlPlaneHealthCheck.Address, "consecutive", consecutiveFailures, "threshold", threshold, "err", err)
+			if callbacks.onUnhealthy(consecutiveFailures >= threshold) {
+				return errHealthCheckStopRequested
 			}
+		} else {
+			consecutiveFailures = 0
+			callbacks.onHealthy()
 		}
+		return nil
+	}, true)
 
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
+	switch {
+	case err == nil || errors.Is(err, ctx.Err()):
+		return
+	case ctx.Err() != nil:
+		log.Debug("Control-plane health check loop exited due to context cancellation", "err", err)
+	case errors.Is(err, errHealthCheckStopRequested):
+		callbacks.onFailure()
+	default:
+		log.Error("Control-plane health check loop exited with error", "err", err)
+		callbacks.onFailure()
 	}
 }
+
+var errHealthCheckStopRequested = errors.New("health check stop requested")
 
 func ControlPlaneElectionVIPs(config *kubevip.Config) []string {
 	configured := config.VIP

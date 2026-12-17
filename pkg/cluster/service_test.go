@@ -463,6 +463,52 @@ func TestRoutingTableHealthCheck_RemovesVIPWhenUnhealthy(t *testing.T) {
 		"VIP should be removed once health check becomes unhealthy")
 }
 
+func TestRoutingTableHealthCheck_RemovesVIPWhenShutdownInterruptsCheck(t *testing.T) {
+	t.Parallel()
+	// The server never answers, so the check is still in flight when we cancel.
+	// An interrupted check counts as a failed one, so the VIP is removed.
+	checking := make(chan struct{}, 1)
+	healthcheck := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		checking <- struct{}{}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(healthcheck.Close)
+
+	cfg := newRoutingTableConfig(healthcheck.URL, "")
+	network := &mockNetwork{ip: "10.0.0.1", cidr: testCIDR, present: true}
+	c, err := cluster.InitCluster(cfg, true, nil, nil, route.NewManager(), nil)
+	if err != nil {
+		t.Fatalf("InitCluster: %v", err)
+	}
+	c.Network = []vip.Network{network}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.StartVipService(ctx, cfg, nil, nil, func() {})
+	}()
+
+	select {
+	case <-checking:
+	case <-time.After(5 * time.Second):
+		t.Fatal("health check did not start")
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("StartVipService() error = %v, want nil on shutdown", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartVipService did not stop after context cancellation")
+	}
+	if network.isPresent() {
+		t.Fatal("an interrupted check should be treated as a failure and remove the VIP")
+	}
+}
+
 func TestRoutingTableHealthCheck_AddsIPv6VIPWithIPv4HealthCheckURL(t *testing.T) {
 	t.Parallel()
 	healthcheck := newTestHealthServer(t, http.StatusOK)
