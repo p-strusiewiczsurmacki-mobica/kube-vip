@@ -84,7 +84,7 @@ func (cluster *Cluster) StartCluster(ctx context.Context, c *kubevip.Config,
 
 			if c.EnableARP && c.EnableControlPlane && c.ControlPlaneHealthCheck.Address != "" {
 				leaderWG.Go(func() {
-					callbacks := arpHealthCheckCallbacks(cancelElection)
+					callbacks := arpHealthCheckCallbacks(cancelElection, arpHealthcheckStartLog(c, cluster))
 					cluster.healthCheckLoop(leaderCtx, c, callbacks)
 				})
 			}
@@ -119,7 +119,7 @@ func (cluster *Cluster) StartCluster(ctx context.Context, c *kubevip.Config,
 				defer leaderWG.Wait()
 
 				leaderWG.Go(func() {
-					callbacks := arpHealthCheckCallbacks(cancelElection)
+					callbacks := arpHealthCheckCallbacks(cancelElection, arpHealthcheckStartLog(c, cluster))
 					cluster.healthCheckLoop(ctx, c, callbacks)
 				})
 			}
@@ -148,11 +148,23 @@ func (cluster *Cluster) StartCluster(ctx context.Context, c *kubevip.Config,
 type healthcheckCallbacks struct {
 	onHealthy   func()
 	onUnhealthy func(thresholdReached bool) bool
-	onExit      func()
+	onExit      func(ctx context.Context)
 	onFailure   func()
+	startLog    func()
 }
 
-func arpHealthCheckCallbacks(onFailure func()) *healthcheckCallbacks {
+func arpHealthcheckStartLog(c *kubevip.Config, cluster *Cluster) func() {
+	return func() {
+		log.Info("Starting ARP health check",
+			"address", c.ControlPlaneHealthCheck.Address,
+			"period", time.Duration(c.ControlPlaneHealthCheck.PeriodSeconds)*time.Second,
+			"timeout", cluster.healthCheckHTTPClient.Timeout,
+			"threshold", c.ControlPlaneHealthCheck.FailureThreshold,
+		)
+	}
+}
+
+func arpHealthCheckCallbacks(onFailure func(), startLog func()) *healthcheckCallbacks {
 	return &healthcheckCallbacks{
 		onHealthy: func() {},
 		onUnhealthy: func(thresholdReached bool) bool {
@@ -163,12 +175,13 @@ func arpHealthCheckCallbacks(onFailure func()) *healthcheckCallbacks {
 
 			return thresholdReached
 		},
-		onExit:    func() {},
+		onExit:    func(ctx context.Context) {},
 		onFailure: onFailure,
+		startLog:  startLog,
 	}
 }
 
-func bgpHealthCheckCallbacks(ctx context.Context, c *kubevip.Config, bgpServer bgp.BGPManager, network vip.Network) *healthcheckCallbacks {
+func bgpHealthCheckCallbacks(ctx context.Context, c *kubevip.Config, bgpServer bgp.BGPManager, network vip.Network, startLog func()) *healthcheckCallbacks {
 	routeAnnounced := false
 	vipCIDR := network.CIDR()
 
@@ -204,7 +217,7 @@ func bgpHealthCheckCallbacks(ctx context.Context, c *kubevip.Config, bgpServer b
 		},
 		onUnhealthy: func(thresholdReached bool) bool {
 			if thresholdReached && routeAnnounced {
-				log.Warn("BGP health check threshold reached, withdrawing route", "failureThreshold", c.ControlPlaneHealthCheck.FailureThreshold, "cidr", vipCIDR)
+				log.Warn("BGP health check threshold reached, withdrawing route", "cidr", vipCIDR)
 				if err := bgpServer.DelHost(ctx, vipCIDR, c.NodeName); err != nil {
 					log.Error("BGP health check: failed to withdraw route", "cidr", vipCIDR, "err", err)
 				} else {
@@ -225,14 +238,16 @@ func bgpHealthCheckCallbacks(ctx context.Context, c *kubevip.Config, bgpServer b
 			}
 			return false
 		},
-		onExit: func() {
+		onExit: func(ctx context.Context) {
 			if routeAnnounced {
+				log.Info("BGP health check exiting, withdrawing route", "cidr", vipCIDR)
 				if err := bgpServer.DelHost(ctx, vipCIDR, c.NodeName); err != nil {
 					log.Error("BGP health check: failed to withdraw route", "cidr", vipCIDR, "err", err)
 				}
 			}
 		},
 		onFailure: func() {},
+		startLog:  startLog,
 	}
 }
 
@@ -265,14 +280,15 @@ func (cluster *Cluster) healthCheckLoop(ctx context.Context, c *kubevip.Config, 
 		return
 	}
 
-	log.Info("Starting health check",
-		"address", c.ControlPlaneHealthCheck.Address,
-		"period", period,
-		"timeout", cluster.healthCheckHTTPClient.Timeout,
-		"threshold", threshold,
-	)
+	if callbacks.startLog != nil {
+		callbacks.startLog()
+	}
 
-	defer callbacks.onExit()
+	defer func() {
+		exitCtx, exitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer exitCancel()
+		callbacks.onExit(exitCtx)
+	}()
 
 	consecutiveFailures := 0
 	ticker := time.NewTicker(period)

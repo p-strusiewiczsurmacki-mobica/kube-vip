@@ -78,7 +78,17 @@ func (cluster *Cluster) StartVipService(ctx context.Context, c *kubevip.Config, 
 			if c.ControlPlaneHealthCheck.Address != "" {
 				// The health check loop owns route advertisement/withdrawal when configured.
 				wg.Go(func() {
-					callbacks := bgpHealthCheckCallbacks(ctx, c, bgpServer, network)
+					startLog := func() {
+						log.Info("Starting BGP health check",
+							"address", c.ControlPlaneHealthCheck.Address,
+							"cidr", network.CIDR(),
+							"period", time.Duration(c.ControlPlaneHealthCheck.PeriodSeconds)*time.Second,
+							"timeout", cluster.healthCheckHTTPClient.Timeout,
+							"threshold", c.ControlPlaneHealthCheck.FailureThreshold,
+							"gateVIP", c.ControlPlaneHealthCheck.GateVIP,
+						)
+					}
+					callbacks := bgpHealthCheckCallbacks(ctx, c, bgpServer, network, startLog)
 					cluster.healthCheckLoop(ctx, c, callbacks)
 				})
 			} else {
